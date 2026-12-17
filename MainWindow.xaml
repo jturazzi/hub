@@ -105,6 +105,7 @@
             <RowDefinition Height="38" />
             <RowDefinition Height="44" />
             <RowDefinition Height="2"  />
+            <RowDefinition Height="Auto" />
             <RowDefinition Height="*"  />
         </Grid.RowDefinitions>
 
@@ -133,7 +134,6 @@
                         Style="{StaticResource AddTabButtonStyle}"
                         Margin="4,0,6,0"
                         VerticalAlignment="Center"
-                        ToolTip="Nouvel onglet"
                         Click="AddTab_Click">+</Button>
             </Grid>
         </Border>
@@ -167,7 +167,6 @@
                 </Button>
                 <Button x:Name="HomeButton" Grid.Column="3"
                         Style="{StaticResource NavButtonStyle}"
-                        ToolTip="Accueil"
                         Click="Home_Click" Margin="0,0,6,0">
                     <Path Width="16" Height="16"
                           Stretch="Uniform"
@@ -238,7 +237,20 @@
                      Background="Transparent"
                      BorderThickness="0" />
 
-        <ContentControl x:Name="BrowserHost" Grid.Row="3" />
+        <!-- Bandeau d'avertissement (inactivité). WPF ne peut pas se superposer à WebView2 : ligne dédiée. -->
+        <Border x:Name="IdleBanner"
+                Grid.Row="3"
+                Background="#FFF4CE"
+                BorderBrush="#F2D675" BorderThickness="0,0,0,1"
+                Padding="12,6"
+                Visibility="Collapsed">
+            <TextBlock x:Name="IdleBannerText"
+                       Foreground="#5C4400" FontSize="12"
+                       TextWrapping="Wrap" />
+        </Border>
+
+        <!-- Un WebView2 par onglet, tous enfants de cette grille ; seul l'onglet actif est visible. -->
+        <Grid x:Name="BrowserHost" Grid.Row="4" />
 
     </Grid>
 </Window>

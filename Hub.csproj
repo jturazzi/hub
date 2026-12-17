@@ -9,15 +9,28 @@
     <AssemblyName>Hub</AssemblyName>
     <SelfContained>false</SelfContained>
     <PublishSingleFile>true</PublishSingleFile>
-    <ApplicationIcon Condition="Exists('hub.ico')">hub.ico</ApplicationIcon>
     <PackageIcon>hub.png</PackageIcon>
     <ApplicationIcon>hub.ico</ApplicationIcon>
+    <Version>1.1.0</Version>
+    <Product>Hub</Product>
     <Company>Jérémy TURAZZI</Company>
+    <Copyright>© Jérémy TURAZZI</Copyright>
+    <Description>Portail web cloisonné par utilisateur AD pour postes à session Windows partagée</Description>
+    <SatelliteResourceLanguages>fr;en</SatelliteResourceLanguages>
+    <!-- Permet de compiler hors Windows (CI, contrôle de compilation) -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <PackageProjectUrl></PackageProjectUrl>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/jturazzi/hub</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
   </PropertyGroup>
+
+  <!-- Projet de tests : ne pas l'inclure dans l'application -->
+  <ItemGroup>
+    <Compile Remove="tests/**" />
+    <None Remove="tests/**" />
+    <Page Remove="tests/**" />
+  </ItemGroup>
 
   <ItemGroup>
     <Content Include="hub.config.json">

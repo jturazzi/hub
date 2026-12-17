@@ -3,6 +3,15 @@
   "Domain": "company.lan",
   "CacheFolder": null,
   "FirstConnectionUrl": "https://intranet.company.lan/premiere-connexion",
+
+  "IdleTimeoutMinutes": 15,
+  "MaxLoginAttempts": 5,
+  "LockoutSeconds": 30,
+  "AllowedHosts": [],
+  "EnableDevTools": false,
+  "AuditLogFolder": null,
+  "LogRetentionMonths": 12,
+
   "Apps": [
     { "Name": "Google", "Url": "https://google.com", "OpenOnStartup": true },
     { "Name": "Test 1", "Url": "https://test1.com/" },

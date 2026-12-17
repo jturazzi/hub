@@ -47,4 +47,21 @@
   <data name="Msg_Error"           ><value>Erreur</value></data>
   <data name="Msg_ConfirmDelete"   ><value>Supprimer le profil de {0} ?&#10;&#10;Ses données de navigation (mots de passe, cookies) seront également effacées.</value></data>
   <data name="Msg_ConfirmDelete_Title"><value>Confirmer la suppression</value></data>
+  <data name="App_AlreadyRunning"><value>Hub est déjà ouvert sur cette session Windows.</value></data>
+  <data name="App_ConfigError"><value>La configuration de Hub est invalide :&#10;&#10;{0}&#10;&#10;Contactez votre administrateur.</value></data>
+  <data name="App_UnhandledError"><value>Une erreur inattendue est survenue :&#10;{0}&#10;&#10;Détails dans le journal : {1}</value></data>
+  <data name="Login_Locked"><value>Trop de tentatives échouées. Réessayez dans {0} s.</value></data>
+  <data name="Login_MissingFields"><value>Saisissez l'identifiant et le mot de passe.</value></data>
+  <data name="Login_RemoveProfile"><value>Supprimer ce profil</value></data>
+  <data name="Main_NewTab"><value>Nouvel onglet</value></data>
+  <data name="Main_Home"><value>Accueil</value></data>
+  <data name="Main_CloseTab"><value>Fermer l'onglet (Ctrl+W)</value></data>
+  <data name="Main_HomeSubtitle"><value>Choisissez un favori pour démarrer</value></data>
+  <data name="Main_HomeEmpty"><value>Aucun favori n'est configuré.</value></data>
+  <data name="Main_BlockedTitle"><value>Adresse non autorisée</value></data>
+  <data name="Main_BlockedText"><value>L'accès à {0} n'est pas autorisé sur ce poste.</value></data>
+  <data name="Main_BrowserCrashed"><value>Le moteur de navigation s'est arrêté de manière inattendue. Vous allez être déconnecté ; reconnectez-vous pour continuer.</value></data>
+  <data name="Main_IdleWarning"><value>Aucune activité détectée : déconnexion automatique dans {0} s. Bougez la souris ou appuyez sur une touche pour rester connecté.</value></data>
+  <data name="Main_Secure"><value>Connexion sécurisée (HTTPS)</value></data>
+  <data name="Main_NotSecure"><value>Connexion non sécurisée (HTTP)</value></data>
 </root>

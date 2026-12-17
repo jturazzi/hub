@@ -7,8 +7,8 @@ using System.Xml.Linq;
 namespace Hub.Services;
 
 /// <summary>
-/// Fournit les chaînes localisées selon la langue du système (fr/en).
-/// Charge Resources/Strings.{lang}.resx au démarrage.
+/// Fournit les chaînes localisées selon la langue du système.
+/// Charge Resources/Strings.en.resx puis Resources/Strings.{lang}.resx si présent.
 /// </summary>
 public static class L10n
 {
@@ -17,22 +17,21 @@ public static class L10n
     static L10n()
     {
         var lang = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.ToLowerInvariant();
-        if (lang != "fr") lang = "en";   // fallback anglais
 
-        // Cherche le fichier resx à côté de l'exe
-        var base64 = AppContext.BaseDirectory;
-        var path   = Path.Combine(base64, "Resources", $"Strings.{lang}.resx");
+        // Anglais chargé d'abord comme base : une clé absente d'une traduction retombe sur l'anglais.
+        TryLoad("en");
+        if (lang != "en") TryLoad(lang);
+    }
 
-        // Fallback sur le répertoire source (développement)
+    private static void TryLoad(string lang)
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Resources", $"Strings.{lang}.resx");
         if (!File.Exists(path))
-        {
             path = Path.Combine(AppContext.BaseDirectory, $"Strings.{lang}.resx");
-        }
+        if (!File.Exists(path)) return;
 
-        if (File.Exists(path))
-        {
-            Load(path);
-        }
+        try { Load(path); }
+        catch (Exception ex) { System.Diagnostics.Trace.WriteLine($"Traduction {path} illisible : {ex.Message}"); }
     }
 
     /// <summary>Retourne la valeur localisée pour la clé donnée.</summary>

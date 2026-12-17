@@ -1,13 +1,18 @@
-; ============================================================
+﻿; ============================================================
 ;  Hub — Script d'installation Inno Setup
-;  Génère : installer\Output\Hub-Setup.exe
+;  Génère : installer\Output\Hub-Setup-<version>.exe
 ; ============================================================
 
 #define AppName      "Hub"
-#define AppVersion   "1.0"
+; Version injectée par Build-Installer.ps1 (/DAppVersion=x.y.z, lue dans Hub.csproj)
+#ifndef AppVersion
+  #define AppVersion "1.1.0"
+#endif
 #define AppPublisher "Jérémy TURAZZI"
 #define AppExeName   "Hub.exe"
-#define PublishDir   "..\bin\Release\net8.0-windows\win-x64"
+#ifndef PublishDir
+  #define PublishDir "..\artifacts\publish"
+#endif
 
 [Setup]
 AppId                    = {{6748CD16-CF12-4091-900A-6A8EA7A23219}
@@ -20,7 +25,7 @@ DefaultGroupName         = {#AppName}
 UninstallDisplayName     = {#AppName}
 UninstallDisplayIcon     = {app}\{#AppExeName}
 OutputDir                = Output
-OutputBaseFilename       = Hub-Setup
+OutputBaseFilename       = Hub-Setup-{#AppVersion}
 SetupIconFile            = ..\hub.ico
 Compression              = lzma2/ultra64
 SolidCompression         = yes
@@ -30,7 +35,11 @@ ArchitecturesInstallIn64BitMode = x64compatible
 MinVersion               = 10.0
 DisableProgramGroupPage  = yes
 ; Affiche la version dans Ajout/Suppression de programmes
-VersionInfoVersion       = 1.0
+VersionInfoVersion       = {#AppVersion}
+; Refuse la mise à jour tant que Hub tourne (mutex créé par l'application)
+AppMutex                 = Hub-SingleInstance
+CloseApplications        = yes
+RestartApplications      = no
 VersionInfoCompany       = {#AppPublisher}
 VersionInfoDescription   = {#AppName}
 
@@ -46,11 +55,20 @@ Name: "desktopicon"; \
 
 ; ── Fichiers à installer ─────────────────────────────────────
 [Files]
-; Application publiée (tous les fichiers de win-x64, sauf le sous-dossier publish et les symboles)
+; Application publiée (sortie de dotnet publish), hors configuration et symboles
 Source: "{#PublishDir}\*"; \
   DestDir: "{app}"; \
-  Excludes: "publish,*.pdb,*.xml"; \
+  Excludes: "hub.config.json,*.pdb,*.xml"; \
   Flags: ignoreversion recursesubdirs createallsubdirs
+
+; Configuration : installée une seule fois, JAMAIS écrasée ni supprimée par une mise à jour / désinstallation.
+; Pour un déploiement centralisé, préférer %ProgramData%\Hub\hub.config.json (prioritaire).
+Source: "{#PublishDir}\hub.config.json"; \
+  DestDir: "{app}"; \
+  Flags: onlyifdoesntexist uninsneveruninstall
+
+[Dirs]
+Name: "{commonappdata}\Hub"
 
 ; ── Raccourcis créés ─────────────────────────────────────────
 [Icons]
@@ -96,26 +114,43 @@ begin
   end;
 end;
 
-// Avertit l'utilisateur si .NET 8 est absent, sans bloquer l'installation
-procedure NotifyDotNet8Missing;
+// Runtime WebView2 Evergreen (inclus dans Windows 11, à installer sur certains Windows 10)
+function IsWebView2Installed: Boolean;
+var
+  Version : String;
+begin
+  Result :=
+    (RegQueryStringValue(HKLM, 'SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Version) and (Version <> '') and (Version <> '0.0.0.0'))
+    or (RegQueryStringValue(HKLM, 'SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Version) and (Version <> '') and (Version <> '0.0.0.0'))
+    or (RegQueryStringValue(HKCU, 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}', 'pv', Version) and (Version <> '') and (Version <> '0.0.0.0'));
+end;
+
+// Avertit l'utilisateur si un prérequis manque, sans bloquer l'installation.
+// En mode silencieux (/SILENT, /VERYSILENT : déploiement GPO / SCCM) : aucune boîte de dialogue, journal uniquement.
+procedure NotifyMissing(const Name, Url: String);
 var
   ResultCode : Integer;
 begin
+  Log('Prérequis manquant : ' + Name);
+  if WizardSilent then Exit;
+
   if MsgBox(
-    'Hub nécessite .NET 8 Desktop Runtime pour fonctionner.' + #13#10 +
+    'Hub nécessite ' + Name + ' pour fonctionner.' + #13#10 +
     'Il ne semble pas être installé sur ce poste.' + #13#10#13#10 +
-    'Vous pouvez continuer l''installation et installer .NET 8 ensuite.' + #13#10 +
+    'Vous pouvez continuer l''installation et l''installer ensuite.' + #13#10 +
     'Voulez-vous ouvrir la page de téléchargement maintenant ?',
     mbInformation, MB_YESNO) = IDYES then
   begin
-    ShellExec('open', 'https://dotnet.microsoft.com/download/dotnet/8.0', '', '', SW_SHOW, ewNoWait, ResultCode);
+    ShellExec('open', Url, '', '', SW_SHOW, ewNoWait, ResultCode);
   end;
 end;
 
-// Point d'entrée : informe l'utilisateur si .NET 8 est absent
+// Point d'entrée : vérifie les prérequis
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if not IsDotNet8Installed then
-    NotifyDotNet8Missing;
+    NotifyMissing('.NET 8 Desktop Runtime (x64)', 'https://dotnet.microsoft.com/download/dotnet/8.0');
+  if not IsWebView2Installed then
+    NotifyMissing('Microsoft Edge WebView2 Runtime', 'https://developer.microsoft.com/microsoft-edge/webview2/');
 end;

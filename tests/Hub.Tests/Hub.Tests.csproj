@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    Tests de la logique sans interface (URL, configuration, audit, identifiants).
+    Les sources sont liées depuis le projet principal : ciblage net8.0 → exécutable sur Windows comme sur Linux (CI).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\Models\HubConfig.cs"                Link="Linked\HubConfig.cs" />
+    <Compile Include="..\..\Services\UrlPolicy.cs"              Link="Linked\UrlPolicy.cs" />
+    <Compile Include="..\..\Services\HubConfigService.cs"       Link="Linked\HubConfigService.cs" />
+    <Compile Include="..\..\Services\ConnectionLogService.cs"   Link="Linked\ConnectionLogService.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.11.1" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2" />
+  </ItemGroup>
+</Project>

@@ -17,6 +17,10 @@ public partial class LoginWindow : Window
 
     private SavedUser? _selectedUser;
 
+    // Anti force brute local (le verrouillage AD reste la protection principale)
+    private int      _failedAttempts;
+    private DateTime _lockedUntilUtc = DateTime.MinValue;
+
     public AuthenticatedUser? AuthenticatedUser { get; private set; }
 
     public LoginWindow()
@@ -32,6 +36,8 @@ public partial class LoginWindow : Window
     private void ApplyStrings()
     {
         AppTitleText.Text           = _config.AppTitle;
+        RemoveUserButton.ToolTip    = L10n.T("Login_RemoveProfile");
+        VersionText.Text            = $"v{AppLog.Version}";
         SelectUserLabel.Text        = L10n.T("Login_SelectUser");
         SelectConnectButton.Content = L10n.T("Login_Connect");
         OtherAccountText.Text       = L10n.T("Login_OtherAccount");
@@ -98,7 +104,12 @@ public partial class LoginWindow : Window
         UserHistoryService.Remove(user.SamAccountName);
         ConnectionLogService.LogUserRemoved(user.SamAccountName);
         if (!string.IsNullOrEmpty(user.SidValue))
-            WebViewHostManager.DeleteCacheForSid(user.SidValue, _config.CacheFolder);
+        {
+            var sid       = user.SidValue;
+            var cacheRoot = _config.CacheFolder;
+            // Hors thread UI : la suppression peut réessayer quelques secondes si des fichiers sont verrouillés
+            _ = Task.Run(() => WebViewHostManager.DeleteCacheForSid(sid, cacheRoot));
+        }
 
         var users = UserHistoryService.Load();
         if (users.Count == 0) ShowNewAccountView();
@@ -129,8 +140,15 @@ public partial class LoginWindow : Window
 
     private void FirstConnection_Click(object sender, RoutedEventArgs e)
     {
-        if (!string.IsNullOrWhiteSpace(_config.FirstConnectionUrl))
+        if (string.IsNullOrWhiteSpace(_config.FirstConnectionUrl)) return;
+        try
+        {
             Process.Start(new ProcessStartInfo(_config.FirstConnectionUrl) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Ouverture du lien Première connexion", ex);
+        }
     }
 
     private async void LoginButton_Click(object sender, RoutedEventArgs e)
@@ -146,6 +164,19 @@ public partial class LoginWindow : Window
 
     private async Task AuthenticateAsync(string username, string password, bool isNew)
     {
+        if (string.IsNullOrWhiteSpace(username) || string.IsNullOrEmpty(password))
+        {
+            ShowError(isNew, L10n.T("Login_MissingFields"));
+            return;
+        }
+
+        var remaining = _lockedUntilUtc - DateTime.UtcNow;
+        if (remaining > TimeSpan.Zero)
+        {
+            ShowError(isNew, L10n.T("Login_Locked", Math.Ceiling(remaining.TotalSeconds)));
+            return;
+        }
+
         var activeBtn = isNew ? NewLoginButton : LoginButton;
         activeBtn.IsEnabled = false;
         Cursor = System.Windows.Input.Cursors.Wait;
@@ -165,12 +196,27 @@ public partial class LoginWindow : Window
 
             if (user is null)
             {
-                ShowError(isNew, L10n.T("Login_InvalidCreds"));
                 ConnectionLogService.LogLoginFailed(username);
+                _failedAttempts++;
+                if (_config.MaxLoginAttempts > 0 && _failedAttempts >= _config.MaxLoginAttempts)
+                {
+                    _failedAttempts = 0;
+                    _lockedUntilUtc = DateTime.UtcNow.AddSeconds(_config.LockoutSeconds);
+                    ConnectionLogService.LogLoginLocked(username);
+                    ShowError(isNew, L10n.T("Login_Locked", _config.LockoutSeconds));
+                }
+                else
+                {
+                    ShowError(isNew, L10n.T("Login_InvalidCreds"));
+                }
                 if (isNew) { NewPasswordBox.Clear(); NewPasswordBox.Focus(); }
                 else       { PasswordBox.Clear();    PasswordBox.Focus();    }
                 return;
             }
+
+            _failedAttempts = 0;
+            PasswordBox.Clear();
+            NewPasswordBox.Clear();
 
             var wasAdded = UserHistoryService.Save(user);
             if (wasAdded)
@@ -183,6 +229,7 @@ public partial class LoginWindow : Window
         }
         catch (Exception ex)
         {
+            AppLog.Error($"Authentification de {username}", ex);
             ShowError(isNew, L10n.T("Login_Error", ex.Message));
         }
         finally
