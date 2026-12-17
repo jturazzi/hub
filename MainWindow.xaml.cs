@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
@@ -17,99 +18,296 @@ namespace Hub;
 
 public partial class MainWindow : Window
 {
+    private static readonly TimeSpan IdleWarningDelay = TimeSpan.FromSeconds(60);
+
     private readonly AuthenticatedUser  _authenticatedUser;
     private readonly WebViewHostManager _webViewManager;
     private readonly HubConfig          _config;
+    private readonly IdleMonitor?       _idleMonitor;
 
     private readonly List<BrowserTab> _tabs = new();
     private BrowserTab? _activeTab;
     private bool _isDisposing;
+    private bool _idleLogout;
+    private bool _browserCrashHandled;
     private int  _tabCounter;
 
     public bool RequestedLogout { get; private set; }
 
     private sealed class BrowserTab
     {
-        public string    Key      { get; init; } = "";
-        public string    Title    { get; set; }   = "Nouvel onglet";
-        public AppEntry? App      { get; set; }
-        public string?   Url      { get; set; }
-        public bool      IsHome   { get; set; }
+        public string   Key       { get; init; } = "";
+        public string   Title     { get; set; }  = "";
+        public bool     IsHome    { get; set; }
+        public bool     IsLoading { get; set; }
+        public WebView2? WebView  { get; set; }
+        public CoreWebView2? Core => WebView?.CoreWebView2;
     }
 
     public MainWindow(AuthenticatedUser authenticatedUser)
     {
         _authenticatedUser = authenticatedUser;
         _config            = HubConfigService.Load();
-        _webViewManager    = new WebViewHostManager(authenticatedUser.SidValue, _config.CacheFolder);
+        _webViewManager    = new WebViewHostManager(authenticatedUser.SidValue, _config.CacheFolder, _config.EnableDevTools);
 
         InitializeComponent();
         ApplyConfig();
 
-        Loaded  += MainWindow_Loaded;
-        Closing += MainWindow_Closing;
+        if (_config.IdleTimeoutMinutes > 0)
+        {
+            _idleMonitor = new IdleMonitor(TimeSpan.FromMinutes(_config.IdleTimeoutMinutes), IdleWarningDelay);
+            _idleMonitor.Warning  += OnIdleWarning;
+            _idleMonitor.Resumed  += OnIdleResumed;
+            _idleMonitor.TimedOut += OnIdleTimedOut;
+        }
+
+        Loaded         += MainWindow_Loaded;
+        Closing        += MainWindow_Closing;
+        PreviewKeyDown += MainWindow_PreviewKeyDown;
     }
 
     // ─── Config & UI init ────────────────────────────────────────────────────
 
     private void ApplyConfig()
     {
-        Title                  = $"{_config.AppTitle} - {_authenticatedUser.DisplayName}";
-        UserInfoText.Text      = _authenticatedUser.DisplayName;
+        Title                   = $"{_config.AppTitle} - {_authenticatedUser.DisplayName}";
+        UserInfoText.Text       = _authenticatedUser.DisplayName;
         UserAvatarInitials.Text = GetInitials(_authenticatedUser.DisplayName);
-        LogoutText.Text        = L10n.T("Main_Logout");
-        BackButton.ToolTip     = L10n.T("Main_NavBack");
-        ForwardButton.ToolTip  = L10n.T("Main_NavForward");
-        RefreshButton.ToolTip  = L10n.T("Main_NavRefresh");
+        LogoutText.Text         = L10n.T("Main_Logout");
+        BackButton.ToolTip      = L10n.T("Main_NavBack");
+        ForwardButton.ToolTip   = L10n.T("Main_NavForward");
+        RefreshButton.ToolTip   = L10n.T("Main_NavRefresh");
+        HomeButton.ToolTip      = L10n.T("Main_Home");
+        AddTabButton.ToolTip    = L10n.T("Main_NewTab");
     }
 
     private async void MainWindow_Loaded(object sender, RoutedEventArgs e)
     {
-        var startupApps = _config.Apps.Where(a => a.OpenOnStartup).ToList();
-
-        if (startupApps.Count == 0)
+        try
         {
-            // Aucun favori automatique → on ouvre la page d'accueil
-            await OpenHomeTabAsync();
-            return;
-        }
+            _idleMonitor?.Start();
 
-        // Ouvre tous les favoris marqués OpenOnStartup, le 1er actif
-        for (int i = 0; i < startupApps.Count; i++)
-            await OpenAppInNewTabAsync(startupApps[i], activate: i == 0);
+            var startupApps = _config.Apps.Where(a => a.OpenOnStartup).ToList();
+            if (startupApps.Count == 0)
+            {
+                await OpenTabAsync(url: null, activate: true);
+                return;
+            }
+
+            // Premier favori actif, les suivants préchargés en arrière-plan
+            for (var i = 0; i < startupApps.Count; i++)
+                await OpenTabAsync(startupApps[i].Url, activate: i == 0, title: startupApps[i].Name);
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error("Ouverture des onglets de démarrage", ex);
+        }
     }
 
-    private async Task OpenAppInNewTabAsync(AppEntry app, bool activate)
+    // ─── Création / fermeture d'onglets ──────────────────────────────────────
+
+    /// <summary>
+    /// Crée un onglet. url = null → page d'accueil. Si <paramref name="newWindowRequest"/> est fourni,
+    /// le nouvel onglet devient la fenêtre demandée par window.open (conserve window.opener : SSO, OAuth…).
+    /// </summary>
+    private async Task<BrowserTab?> OpenTabAsync(string? url, bool activate, string? title = null,
+                                                 CoreWebView2NewWindowRequestedEventArgs? newWindowRequest = null)
     {
         var tab = new BrowserTab
         {
-            Key   = $"tab-{++_tabCounter}",
-            App   = app,
-            Url   = app.Url,
-            Title = app.Name
+            Key    = $"tab-{++_tabCounter}",
+            Title  = title ?? (url is null ? L10n.T("Main_Home") : L10n.T("Main_NewTab")),
+            IsHome = url is null && newWindowRequest is null
         };
         _tabs.Add(tab);
 
-        if (activate)
+        try
         {
-            await ShowTabAsync(tab, app.Url);
+            var webView = _webViewManager.GetOrCreate(tab.Key);
+            webView.Visibility = Visibility.Hidden;
+            tab.WebView = webView;
+
+            // Le contrôle doit être dans l'arbre visuel pour que WebView2 s'initialise.
+            BrowserHost.Children.Add(webView);
+
+            if (activate) ActivateTab(tab);
+            else          RebuildTabsBar();
+
+            await _webViewManager.EnsureInitializedAsync(tab.Key);
+            HookCoreEvents(tab);
+
+            if (newWindowRequest is not null)
+                newWindowRequest.NewWindow = tab.Core;
+            else if (url is null)
+                NavigateHome(tab);
+            else
+                tab.Core!.Navigate(url);
+
+            if (tab == _activeTab) UpdateNavBar();
+            return tab;
+        }
+        catch (Exception ex)
+        {
+            AppLog.Error($"Création de l'onglet {tab.Title} ({url})", ex);
+            CloseTab(tab, openHomeIfEmpty: false);
+            MessageBox.Show(this, L10n.T("Msg_LoadError", tab.Title, ex.Message),
+                L10n.T("Msg_Error"), MessageBoxButton.OK, MessageBoxImage.Error);
+            return null;
+        }
+    }
+
+    private void CloseTab(BrowserTab tab, bool openHomeIfEmpty = true)
+    {
+        var index = _tabs.IndexOf(tab);
+        if (index < 0) return;
+
+        _tabs.Remove(tab);
+        if (tab.WebView is not null) BrowserHost.Children.Remove(tab.WebView);
+        _webViewManager.Remove(tab.Key);
+        tab.WebView = null;
+
+        if (_activeTab == tab)
+        {
+            _activeTab = null;
+            if (_tabs.Count == 0)
+            {
+                if (openHomeIfEmpty) _ = OpenTabAsync(url: null, activate: true);
+                else                 RebuildTabsBar();
+                return;
+            }
+            ActivateTab(_tabs[Math.Min(index, _tabs.Count - 1)]);
         }
         else
         {
-            // Préchargement silencieux : on initialise le WebView sans le mettre dans BrowserHost
-            try
-            {
-                var webView = _webViewManager.GetOrCreate(tab.Key);
-                await _webViewManager.EnsureInitializedAsync(tab.Key);
-                HookNavigationEvents(webView);
-                webView.Source = new Uri(app.Url);
-            }
-            catch
-            {
-                // ignore : l'onglet sera (re)chargé au clic
-            }
             RebuildTabsBar();
         }
+    }
+
+    private void ActivateTab(BrowserTab tab)
+    {
+        _activeTab = tab;
+
+        foreach (var t in _tabs)
+            if (t.WebView is not null)
+                t.WebView.Visibility = t == tab ? Visibility.Visible : Visibility.Hidden;
+
+        RebuildTabsBar();
+        UpdateNavBar();
+        ScrollActiveTabIntoView();
+
+        if (!AddressBar.IsKeyboardFocused) tab.WebView?.Focus();
+    }
+
+    private void NavigateHome(BrowserTab tab)
+    {
+        if (tab.Core is null) return;
+        tab.IsHome = true;
+        tab.Title  = L10n.T("Main_Home");
+        tab.Core.NavigateToString(BuildHomeHtml());
+        RebuildTabsBar();
+    }
+
+    // ─── Événements WebView2 (par onglet) ────────────────────────────────────
+
+    private void HookCoreEvents(BrowserTab tab)
+    {
+        var core = tab.Core;
+        if (core is null) return;
+
+        core.SourceChanged += (_, _) =>
+        {
+            if (IsWebSource(core.Source)) tab.IsHome = false;
+            if (tab == _activeTab) UpdateNavBar();
+        };
+
+        core.HistoryChanged += (_, _) =>
+        {
+            if (tab == _activeTab) UpdateNavBar();
+        };
+
+        core.NavigationStarting += (_, e) =>
+        {
+            if (!UrlPolicy.IsAllowed(e.Uri, _config.AllowedHosts))
+            {
+                e.Cancel = true;
+                System.Diagnostics.Trace.WriteLine($"Navigation bloquée (liste blanche) : {e.Uri}");
+                var blockedUrl = e.Uri;
+                Dispatcher.BeginInvoke(() => core.NavigateToString(BuildBlockedHtml(blockedUrl)));
+                return;
+            }
+
+            tab.IsLoading = true;
+            if (tab == _activeTab) UpdateNavBar();
+        };
+
+        core.NavigationCompleted += (_, e) =>
+        {
+            tab.IsLoading = false;
+            if (!e.IsSuccess)
+                System.Diagnostics.Trace.WriteLine($"[{tab.Key}] échec de navigation : {e.WebErrorStatus} ({core.Source})");
+            if (tab == _activeTab) UpdateNavBar();
+        };
+
+        core.DocumentTitleChanged += (_, _) =>
+        {
+            var t = core.DocumentTitle;
+            if (tab.IsHome)
+                tab.Title = L10n.T("Main_Home");
+            else if (!string.IsNullOrWhiteSpace(t) && t != "about:blank")
+                tab.Title = t;
+            RebuildTabsBar();
+        };
+
+        // target="_blank" / window.open → nouvel onglet Hub (même profil, même cloisonnement)
+        core.NewWindowRequested += async (_, e) =>
+        {
+            if (!UrlPolicy.IsAllowed(e.Uri, _config.AllowedHosts))
+            {
+                e.Handled = true;
+                System.Diagnostics.Trace.WriteLine($"Nouvelle fenêtre bloquée (liste blanche) : {e.Uri}");
+                return;
+            }
+
+            var deferral = e.GetDeferral();
+            try
+            {
+                e.Handled = true;
+                await OpenTabAsync(e.Uri, activate: true, newWindowRequest: e);
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        };
+
+        // Fenêtre fermée par le site (window.close) → fermer l'onglet
+        core.WindowCloseRequested += (_, _) => Dispatcher.BeginInvoke(() => CloseTab(tab));
+
+        core.ProcessFailed += (_, e) =>
+        {
+            System.Diagnostics.Trace.WriteLine($"[{tab.Key}] processus WebView2 en échec : {e.ProcessFailedKind} ({e.Reason})");
+
+            if (e.ProcessFailedKind == CoreWebView2ProcessFailedKind.BrowserProcessExited)
+            {
+                // Le moteur entier est perdu : seule une reconnexion le recrée proprement.
+                Dispatcher.BeginInvoke(() =>
+                {
+                    // Un seul message même si tous les onglets signalent la même panne
+                    if (_isDisposing || _browserCrashHandled) return;
+                    _browserCrashHandled = true;
+                    ConnectionLogService.LogLogout(_authenticatedUser.SamAccountName);
+                    MessageBox.Show(this, L10n.T("Main_BrowserCrashed"), L10n.T("Msg_Error"),
+                        MessageBoxButton.OK, MessageBoxImage.Error);
+                    RequestedLogout = true;
+                    Close();
+                });
+            }
+            else if (e.ProcessFailedKind is CoreWebView2ProcessFailedKind.RenderProcessExited
+                                         or CoreWebView2ProcessFailedKind.RenderProcessUnresponsive)
+            {
+                Dispatcher.BeginInvoke(() => { try { core.Reload(); } catch { /* onglet fermé */ } });
+            }
+        };
     }
 
     // ─── Barre des onglets ───────────────────────────────────────────────────
@@ -121,13 +319,21 @@ public partial class MainWindow : Window
             TabsPanel.Children.Add(BuildTabItem(tab));
     }
 
+    private void ScrollActiveTabIntoView()
+    {
+        if (_activeTab is null) return;
+        var index = _tabs.IndexOf(_activeTab);
+        if (index >= 0 && index < TabsPanel.Children.Count && TabsPanel.Children[index] is FrameworkElement fe)
+            fe.BringIntoView();
+    }
+
     private Border BuildTabItem(BrowserTab tab)
     {
         var isActive = tab == _activeTab;
 
         var label = new TextBlock
         {
-            Text                = string.IsNullOrWhiteSpace(tab.Title) ? "Nouvel onglet" : tab.Title,
+            Text                = string.IsNullOrWhiteSpace(tab.Title) ? L10n.T("Main_NewTab") : tab.Title,
             FontSize            = 12,
             Foreground          = new SolidColorBrush(isActive
                                     ? Color.FromRgb(0x0F, 0x4C, 0x8C)
@@ -153,7 +359,7 @@ public partial class MainWindow : Window
             FocusVisualStyle  = null,
             VerticalAlignment = VerticalAlignment.Center,
             Tag               = tab,
-            ToolTip           = "Fermer",
+            ToolTip           = L10n.T("Main_CloseTab"),
             Template          = BuildCloseButtonTemplate()
         };
         closeBtn.Click += CloseTab_Click;
@@ -177,7 +383,8 @@ public partial class MainWindow : Window
             Height        = 33,
             MinWidth      = 120,
             MaxWidth      = 220,
-            CornerRadius  = new CornerRadius(8, 8, 0, 0)
+            CornerRadius  = new CornerRadius(8, 8, 0, 0),
+            ToolTip       = tab.Title
         };
 
         if (isActive)
@@ -192,6 +399,7 @@ public partial class MainWindow : Window
         }
 
         container.MouseLeftButtonDown += TabContainer_Click;
+        container.MouseUp             += TabContainer_MouseUp;
         return container;
     }
 
@@ -229,290 +437,162 @@ public partial class MainWindow : Window
         return tpl;
     }
 
-    private async void TabContainer_Click(object sender, MouseButtonEventArgs e)
+    private void TabContainer_Click(object sender, MouseButtonEventArgs e)
     {
-        if (sender is Border { Tag: BrowserTab tab })
-            await ShowTabAsync(tab);
+        if (sender is Border { Tag: BrowserTab tab } && tab != _activeTab)
+            ActivateTab(tab);
     }
 
-    // ─── Création d'onglets ─────────────────────────────────────────────────
-
-    private async Task OpenHomeTabAsync()
+    private void TabContainer_MouseUp(object sender, MouseButtonEventArgs e)
     {
-        var tab = new BrowserTab
+        // Clic molette = fermer l'onglet (comme dans un navigateur)
+        if (e.ChangedButton == MouseButton.Middle && sender is Border { Tag: BrowserTab tab })
         {
-            Key    = $"tab-{++_tabCounter}",
-            Title  = "Accueil",
-            IsHome = true
-        };
-        _tabs.Add(tab);
-
-        await ShowTabAsync(tab, BuildHomeHtmlDataUri());
-    }
-
-    private async void AddTab_Click(object sender, RoutedEventArgs e)
-    {
-        await OpenHomeTabAsync();
-    }
-
-    private async void Home_Click(object sender, RoutedEventArgs e)
-    {
-        if (_activeTab is null)
-        {
-            await OpenHomeTabAsync();
-            return;
+            e.Handled = true;
+            CloseTab(tab);
         }
-
-        _activeTab.IsHome = true;
-        _activeTab.Title  = "Accueil";
-        _activeTab.Url    = null;
-        _activeTab.App    = null;
-        RebuildTabsBar();
-
-        await ShowTabAsync(_activeTab, BuildHomeHtmlDataUri());
     }
 
-    private async void CloseTab_Click(object sender, RoutedEventArgs e)
+    private void CloseTab_Click(object sender, RoutedEventArgs e)
     {
         e.Handled = true;
-        if (sender is not Button { Tag: BrowserTab tab }) return;
-
-        var index = _tabs.IndexOf(tab);
-        _tabs.Remove(tab);
-        _webViewManager.Remove(tab.Key);
-
-        if (_activeTab == tab)
-        {
-            _activeTab = null;
-            if (_tabs.Count == 0)
-            {
-                await OpenHomeTabAsync();
-                return;
-            }
-            var next = _tabs[Math.Min(index, _tabs.Count - 1)];
-            await ShowTabAsync(next);
-        }
-        else
-        {
-            RebuildTabsBar();
-        }
+        if (sender is Button { Tag: BrowserTab tab }) CloseTab(tab);
     }
 
-    // ─── Affichage d'un onglet ──────────────────────────────────────────────
+    private async void AddTab_Click(object sender, RoutedEventArgs e) =>
+        await OpenTabAsync(url: null, activate: true);
 
-    private async Task ShowTabAsync(BrowserTab tab, string? navigateTo = null)
+    private void Home_Click(object sender, RoutedEventArgs e)
     {
-        try
-        {
-            try { CoreWebView2Environment.GetAvailableBrowserVersionString(); }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this,
-                    L10n.T("Msg_WebView2Missing", ex.Message),
-                    L10n.T("Msg_Error"), MessageBoxButton.OK, MessageBoxImage.Error);
-                return;
-            }
-
-            _activeTab = tab;
-            RebuildTabsBar();
-
-            var webView = _webViewManager.GetOrCreate(tab.Key);
-            BrowserHost.Content = webView;
-
-            await _webViewManager.EnsureInitializedAsync(tab.Key);
-            HookNavigationEvents(webView);
-
-            if (!string.IsNullOrEmpty(navigateTo))
-            {
-                if (navigateTo.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                    webView.CoreWebView2.NavigateToString(BuildHomeHtml());
-                else
-                    webView.Source = new Uri(navigateTo);
-            }
-            else
-            {
-                UpdateNavBar(webView);
-            }
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(this, L10n.T("Msg_LoadError", tab.Title, ex.Message),
-                L10n.T("Msg_Error"), MessageBoxButton.OK, MessageBoxImage.Error);
-        }
+        if (_activeTab is null) _ = OpenTabAsync(url: null, activate: true);
+        else                    NavigateHome(_activeTab);
     }
 
-    // ─── Page d'accueil "Nouvel onglet" ─────────────────────────────────────
+    // ─── Pages internes (accueil, adresse bloquée) ──────────────────────────
 
-    private static string BuildHomeHtmlDataUri() => "data:home";
-
-    private string BuildHomeHtml()
-    {
-        var sb = new StringBuilder();
-        sb.Append("""
-<!doctype html><html><head><meta charset="utf-8"><title>Nouvel onglet</title>
-<style>
+    private const string InternalPageCss = """
   body{margin:0;font-family:'Segoe UI Variable Text','Segoe UI',sans-serif;
        background:linear-gradient(180deg,#F7F9FC 0%,#EEF2F8 100%);color:#1A1A1A;
-       min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:80px 24px;}
-  h1{font-size:28px;font-weight:600;margin:0 0 8px;color:#0F4C8C;}
-  p{color:#5A6470;font-size:14px;margin:0 0 40px;}
+       min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:80px 24px;box-sizing:border-box;}
+  h1{font-size:28px;font-weight:600;margin:0 0 8px;color:#0F4C8C;text-align:center;}
+  p{color:#5A6470;font-size:14px;margin:0 0 40px;text-align:center;word-break:break-all;}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));
         gap:16px;max-width:900px;width:100%;}
   .card{background:#fff;border-radius:12px;padding:20px 18px;text-decoration:none;
         color:#1A1A1A;box-shadow:0 1px 3px rgba(0,0,0,.06);transition:.18s;
-      display:flex;align-items:center;gap:14px;cursor:pointer;}
-  .card:hover{transform:translateY(-2px);box-shadow:0 6px 16px rgba(0,0,0,.10);}
+        display:flex;align-items:center;gap:14px;cursor:pointer;}
+  .card:hover,.card:focus{transform:translateY(-2px);box-shadow:0 6px 16px rgba(0,0,0,.10);outline:none;}
   .pill{width:38px;height:38px;border-radius:50%;display:flex;align-items:center;
         justify-content:center;color:#fff;font-weight:700;font-size:14px;flex-shrink:0;}
   .name{font-size:14px;font-weight:600;}
-</style></head><body>
-<h1>Hub
-""");
-        sb.Append(System.Net.WebUtility.HtmlEncode(_config.AppTitle is { Length: > 0 } t ? " - " + t : ""));
-        sb.Append("</h1><p>Choisissez un favori pour démarrer</p><div class='grid'>");
+""";
 
-        for (int i = 0; i < _config.Apps.Count; i++)
+    private string BuildHomeHtml()
+    {
+        var sb = new StringBuilder();
+        sb.Append("<!doctype html><html><head><meta charset='utf-8'>")
+          .Append("<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">")
+          .Append("<title>").Append(Enc(L10n.T("Main_Home"))).Append("</title><style>")
+          .Append(InternalPageCss)
+          .Append("</style></head><body><h1>")
+          .Append(Enc(_config.AppTitle))
+          .Append("</h1><p>")
+          .Append(Enc(_config.Apps.Count > 0 ? L10n.T("Main_HomeSubtitle") : L10n.T("Main_HomeEmpty")))
+          .Append("</p><div class='grid'>");
+
+        for (var i = 0; i < _config.Apps.Count; i++)
         {
             var app   = _config.Apps[i];
             var color = AvatarColor(i);
             var hex   = $"#{color.R:X2}{color.G:X2}{color.B:X2}";
-            var init  = GetInitials(app.Name).Substring(0, 1);
-                        sb.Append($"<a class='card' href='{System.Net.WebUtility.HtmlEncode(app.Url)}'>")
-              .Append($"<div class='pill' style='background:{hex}'>{System.Net.WebUtility.HtmlEncode(init)}</div>")
-                            .Append("<div class='name'>")
-              .Append(System.Net.WebUtility.HtmlEncode(app.Name))
-                            .Append("</div></a>");
+            var init  = GetInitials(app.Name)[..1];
+
+            sb.Append($"<a class='card' href='{Enc(app.Url)}'>")
+              .Append($"<div class='pill' style='background:{hex}'>{Enc(init)}</div>")
+              .Append("<div class='name'>").Append(Enc(app.Name)).Append("</div></a>");
         }
+
         sb.Append("</div></body></html>");
         return sb.ToString();
     }
 
+    private static string BuildBlockedHtml(string url) =>
+        "<!doctype html><html><head><meta charset='utf-8'>" +
+        "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'\">" +
+        $"<title>{Enc(L10n.T("Main_BlockedTitle"))}</title><style>{InternalPageCss}</style></head><body>" +
+        $"<h1>{Enc(L10n.T("Main_BlockedTitle"))}</h1><p>{Enc(L10n.T("Main_BlockedText", url))}</p></body></html>";
+
+    private static string Enc(string s) => WebUtility.HtmlEncode(s);
+
     // ─── Barre de navigation ─────────────────────────────────────────────────
 
-    private void HookNavigationEvents(WebView2 webView)
+    private static bool IsWebSource(string? src) =>
+        src is not null
+        && (src.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+         || src.StartsWith("https://", StringComparison.OrdinalIgnoreCase));
+
+    private void UpdateNavBar()
     {
-        if (webView.CoreWebView2 is null) return;
+        var core = _activeTab?.Core;
+        var src  = core?.Source ?? string.Empty;
+        var web  = IsWebSource(src) && _activeTab is { IsHome: false };
 
-        webView.CoreWebView2.SourceChanged       -= OnSourceChanged;
-        webView.CoreWebView2.HistoryChanged      -= OnHistoryChanged;
-        webView.CoreWebView2.NavigationStarting  -= OnNavigationStarting;
-        webView.CoreWebView2.NavigationCompleted -= OnNavigationCompleted;
-        webView.CoreWebView2.DocumentTitleChanged -= OnDocumentTitleChanged;
+        if (!AddressBar.IsKeyboardFocused)
+            AddressBar.Text = web ? src : string.Empty;
 
-        webView.CoreWebView2.SourceChanged       += OnSourceChanged;
-        webView.CoreWebView2.HistoryChanged      += OnHistoryChanged;
-        webView.CoreWebView2.NavigationStarting  += OnNavigationStarting;
-        webView.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
-        webView.CoreWebView2.DocumentTitleChanged += OnDocumentTitleChanged;
+        var https = web && src.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
+        LockIcon.Text       = https ? "\U0001F512" : "\u24D8";
+        LockIcon.Foreground = new SolidColorBrush(https ? Color.FromRgb(0x2E, 0xA0, 0x43) : Color.FromRgb(0x88, 0x90, 0x98));
+        LockIcon.Visibility = web ? Visibility.Visible : Visibility.Collapsed;
+        LockIcon.ToolTip    = https ? L10n.T("Main_Secure") : L10n.T("Main_NotSecure");
 
-        UpdateNavBar(webView);
+        BackButton.IsEnabled    = core?.CanGoBack    ?? false;
+        ForwardButton.IsEnabled = core?.CanGoForward ?? false;
+
+        var loading = _activeTab?.IsLoading ?? false;
+        RefreshIcon.Text      = loading ? "✕" : "↻";
+        LoadingBar.Visibility = loading ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void OnSourceChanged(object? sender, CoreWebView2SourceChangedEventArgs e)
-    {
-        if (sender is not CoreWebView2 core) return;
-        Dispatcher.Invoke(() =>
-        {
-            var src = core.Source ?? string.Empty;
-            // Ne pas afficher l'URL "about:blank" interne de la page d'accueil
-            if (src.StartsWith("data:", StringComparison.OrdinalIgnoreCase) || src == "about:blank")
-                AddressBar.Text = string.Empty;
-            else
-                AddressBar.Text = src;
-
-            if (_activeTab is { IsHome: false } tab)
-                tab.Url = src;
-        });
-    }
-
-    private void OnHistoryChanged(object? sender, object e)
-    {
-        if (BrowserHost.Content is WebView2 webView)
-            Dispatcher.Invoke(() =>
-            {
-                BackButton.IsEnabled    = webView.CoreWebView2?.CanGoBack    ?? false;
-                ForwardButton.IsEnabled = webView.CoreWebView2?.CanGoForward ?? false;
-            });
-    }
-
-    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
-    {
-        Dispatcher.Invoke(() =>
-        {
-            RefreshIcon.Text      = "✕";
-            LoadingBar.Visibility = Visibility.Visible;
-        });
-    }
-
-    private void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs e)
-    {
-        Dispatcher.Invoke(() =>
-        {
-            RefreshIcon.Text      = "↻";
-            LoadingBar.Visibility = Visibility.Collapsed;
-            if (BrowserHost.Content is WebView2 webView)
-                UpdateNavBar(webView);
-        });
-    }
-
-    private void OnDocumentTitleChanged(object? sender, object e)
-    {
-        if (sender is not CoreWebView2 core || _activeTab is null) return;
-        Dispatcher.Invoke(() =>
-        {
-            var t = core.DocumentTitle;
-            if (!string.IsNullOrWhiteSpace(t))
-            {
-                _activeTab.Title = t;
-                RebuildTabsBar();
-            }
-        });
-    }
-
-    private void UpdateNavBar(WebView2 webView)
-    {
-        var src = webView.CoreWebView2?.Source ?? string.Empty;
-        AddressBar.Text         = (src == "about:blank" || src.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
-                                  ? string.Empty : src;
-        BackButton.IsEnabled    = webView.CoreWebView2?.CanGoBack    ?? false;
-        ForwardButton.IsEnabled = webView.CoreWebView2?.CanGoForward ?? false;
-    }
-
-    private void Back_Click(object sender, RoutedEventArgs e)
-    {
-        if (BrowserHost.Content is WebView2 wv) wv.CoreWebView2?.GoBack();
-    }
-
-    private void Forward_Click(object sender, RoutedEventArgs e)
-    {
-        if (BrowserHost.Content is WebView2 wv) wv.CoreWebView2?.GoForward();
-    }
+    private void Back_Click(object sender, RoutedEventArgs e)    => _activeTab?.Core?.GoBack();
+    private void Forward_Click(object sender, RoutedEventArgs e) => _activeTab?.Core?.GoForward();
 
     private void Refresh_Click(object sender, RoutedEventArgs e)
     {
-        if (BrowserHost.Content is WebView2 wv)
-        {
-            if (RefreshIcon.Text == "✕") wv.CoreWebView2?.Stop();
-            else                         wv.CoreWebView2?.Reload();
-        }
+        var tab = _activeTab;
+        if (tab?.Core is null) return;
+
+        if (tab.IsLoading)  tab.Core.Stop();
+        else if (tab.IsHome) NavigateHome(tab);
+        else                tab.Core.Reload();
     }
 
     private void AddressBar_KeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Enter) return;
-        if (BrowserHost.Content is not WebView2 webView) return;
-
-        var input = AddressBar.Text.Trim();
-        if (string.IsNullOrEmpty(input)) return;
-        if (!input.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-         && !input.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
-            input = "https://" + input;
-
-        if (Uri.TryCreate(input, UriKind.Absolute, out var uri))
+        if (e.Key == Key.Escape)
         {
-            if (_activeTab is not null) _activeTab.IsHome = false;
-            webView.Source = uri;
+            e.Handled = true;
+            _activeTab?.WebView?.Focus();   // perte de focus → UpdateNavBar restaure l'adresse
+            UpdateNavBar();
+            return;
         }
+
+        if (e.Key != Key.Enter) return;
+        e.Handled = true;
+
+        var tab = _activeTab;
+        if (tab?.Core is null) return;
+
+        var uri = UrlPolicy.NormalizeAddressInput(AddressBar.Text);
+        if (uri is null)
+        {
+            System.Media.SystemSounds.Beep.Play();
+            return;
+        }
+
+        tab.IsHome = false;
+        tab.Core.Navigate(uri.AbsoluteUri);
+        tab.WebView?.Focus();
     }
 
     private void AddressBar_GotFocus(object sender, RoutedEventArgs e)
@@ -526,6 +606,33 @@ public partial class MainWindow : Window
     {
         AddressBarBorder.BorderBrush = new SolidColorBrush(Color.FromRgb(0xDD, 0xE2, 0xE8));
         AddressBarBorder.Background  = new SolidColorBrush(Color.FromRgb(0xF3, 0xF5, 0xF8));
+        UpdateNavBar();
+    }
+
+    // ─── Raccourcis clavier ──────────────────────────────────────────────────
+
+    private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var ctrl  = Keyboard.Modifiers == ModifierKeys.Control;
+        var alt   = Keyboard.Modifiers == ModifierKeys.Alt;
+        var shift = Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift);
+        var key   = e.Key == Key.System ? e.SystemKey : e.Key;
+
+        if (ctrl && key == Key.T)                       { e.Handled = true; _ = OpenTabAsync(null, activate: true); }
+        else if (ctrl && key is Key.W or Key.F4)        { e.Handled = true; if (_activeTab is not null) CloseTab(_activeTab); }
+        else if (ctrl && key == Key.L || key == Key.F6) { e.Handled = true; AddressBar.Focus(); AddressBar.SelectAll(); }
+        else if (ctrl && key == Key.Tab)                { e.Handled = true; CycleTab(+1); }
+        else if (shift && key == Key.Tab)               { e.Handled = true; CycleTab(-1); }
+        else if (alt && key == Key.Left)                { e.Handled = true; _activeTab?.Core?.GoBack(); }
+        else if (alt && key == Key.Right)               { e.Handled = true; _activeTab?.Core?.GoForward(); }
+        else if (alt && key == Key.Home)                { e.Handled = true; Home_Click(this, new RoutedEventArgs()); }
+    }
+
+    private void CycleTab(int delta)
+    {
+        if (_tabs.Count < 2 || _activeTab is null) return;
+        var i = (_tabs.IndexOf(_activeTab) + delta + _tabs.Count) % _tabs.Count;
+        ActivateTab(_tabs[i]);
     }
 
     // ─── Défilement horizontal de la barre d'onglets à la molette ───────────
@@ -535,6 +642,25 @@ public partial class MainWindow : Window
         if (sender is not ScrollViewer sv) return;
         sv.ScrollToHorizontalOffset(sv.HorizontalOffset - e.Delta);
         e.Handled = true;
+    }
+
+    // ─── Inactivité ──────────────────────────────────────────────────────────
+
+    private void OnIdleWarning(TimeSpan remaining)
+    {
+        IdleBannerText.Text   = L10n.T("Main_IdleWarning", Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds)));
+        IdleBanner.Visibility = Visibility.Visible;
+    }
+
+    private void OnIdleResumed() => IdleBanner.Visibility = Visibility.Collapsed;
+
+    private void OnIdleTimedOut()
+    {
+        System.Diagnostics.Trace.WriteLine($"Déconnexion pour inactivité : {_authenticatedUser.SamAccountName}");
+        ConnectionLogService.LogIdleLogout(_authenticatedUser.SamAccountName);
+        _idleLogout     = true;
+        RequestedLogout = true;
+        Close();
     }
 
     // ─── Déconnexion / fermeture ─────────────────────────────────────────────
@@ -550,12 +676,18 @@ public partial class MainWindow : Window
     {
         if (_isDisposing) return;
         _isDisposing = true;
-        Loaded  -= MainWindow_Loaded;
-        Closing -= MainWindow_Closing;
+        Loaded         -= MainWindow_Loaded;
+        Closing        -= MainWindow_Closing;
+        PreviewKeyDown -= MainWindow_PreviewKeyDown;
 
         if (!RequestedLogout)
             ConnectionLogService.LogWindowClosed(_authenticatedUser.SamAccountName);
 
+        System.Diagnostics.Trace.WriteLine(
+            $"Fin de session {_authenticatedUser.SamAccountName} ({(_idleLogout ? "inactivité" : RequestedLogout ? "déconnexion" : "fermeture")})");
+
+        _idleMonitor?.Dispose();
+        BrowserHost.Children.Clear();
         _webViewManager.Dispose();
     }
 
@@ -567,7 +699,7 @@ public partial class MainWindow : Window
         var parts = displayName.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
         return parts.Length >= 2
             ? $"{char.ToUpper(parts[0][0])}{char.ToUpper(parts[^1][0])}"
-            : char.ToUpper(displayName[0]).ToString();
+            : char.ToUpper(parts[0][0]).ToString();
     }
 
     private static Color AvatarColor(int index)

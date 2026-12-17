@@ -31,8 +31,9 @@ public static class UserHistoryService
             var json    = Encoding.UTF8.GetString(plain);
             return JsonSerializer.Deserialize<List<SavedUser>>(json) ?? [];
         }
-        catch
+        catch (Exception ex)
         {
+            System.Diagnostics.Trace.WriteLine($"Historique utilisateurs illisible ({FilePath}) : {ex.Message}");
             return [];
         }
     }
@@ -45,7 +46,11 @@ public static class UserHistoryService
         var json   = JsonSerializer.Serialize(users);
         var plain  = Encoding.UTF8.GetBytes(json);
         var cipher = ProtectedData.Protect(plain, null, DataProtectionScope.LocalMachine);
-        File.WriteAllBytes(FilePath, cipher);
+
+        // Écriture atomique : un crash pendant l'écriture ne doit pas corrompre l'historique.
+        var tmp = FilePath + ".tmp";
+        File.WriteAllBytes(tmp, cipher);
+        File.Move(tmp, FilePath, overwrite: true);
     }
 
     // ─── Sauvegarde ──────────────────────────────────────────────────────────
@@ -82,9 +87,10 @@ public static class UserHistoryService
             Persist(users);
             return isNew;
         }
-        catch
+        catch (Exception ex)
         {
             // Non bloquant
+            System.Diagnostics.Trace.WriteLine($"Sauvegarde historique impossible : {ex.Message}");
             return false;
         }
     }
@@ -99,9 +105,10 @@ public static class UserHistoryService
             users.RemoveAll(u => string.Equals(u.SamAccountName, samAccountName, StringComparison.OrdinalIgnoreCase));
             Persist(users);
         }
-        catch
+        catch (Exception ex)
         {
             // Non bloquant
+            System.Diagnostics.Trace.WriteLine($"Suppression historique impossible : {ex.Message}");
         }
     }
 }

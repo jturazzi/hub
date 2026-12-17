@@ -47,4 +47,21 @@
   <data name="Msg_Error"           ><value>Error</value></data>
   <data name="Msg_ConfirmDelete"   ><value>Delete the profile of {0}?&#10;&#10;Their browsing data (passwords, cookies) will also be erased.</value></data>
   <data name="Msg_ConfirmDelete_Title"><value>Confirm deletion</value></data>
+  <data name="App_AlreadyRunning"><value>Hub is already running in this Windows session.</value></data>
+  <data name="App_ConfigError"><value>Hub configuration is invalid:&#10;&#10;{0}&#10;&#10;Please contact your administrator.</value></data>
+  <data name="App_UnhandledError"><value>An unexpected error occurred:&#10;{0}&#10;&#10;Details in the log: {1}</value></data>
+  <data name="Login_Locked"><value>Too many failed attempts. Try again in {0} s.</value></data>
+  <data name="Login_MissingFields"><value>Enter your username and password.</value></data>
+  <data name="Login_RemoveProfile"><value>Remove this profile</value></data>
+  <data name="Main_NewTab"><value>New tab</value></data>
+  <data name="Main_Home"><value>Home</value></data>
+  <data name="Main_CloseTab"><value>Close tab (Ctrl+W)</value></data>
+  <data name="Main_HomeSubtitle"><value>Pick a favorite to get started</value></data>
+  <data name="Main_HomeEmpty"><value>No favorites are configured.</value></data>
+  <data name="Main_BlockedTitle"><value>Address not allowed</value></data>
+  <data name="Main_BlockedText"><value>Access to {0} is not allowed on this computer.</value></data>
+  <data name="Main_BrowserCrashed"><value>The browser engine stopped unexpectedly. You will be signed out; sign in again to continue.</value></data>
+  <data name="Main_IdleWarning"><value>No activity detected: automatic sign-out in {0} s. Move the mouse or press a key to stay signed in.</value></data>
+  <data name="Main_Secure"><value>Secure connection (HTTPS)</value></data>
+  <data name="Main_NotSecure"><value>Not secure (HTTP)</value></data>
 </root>

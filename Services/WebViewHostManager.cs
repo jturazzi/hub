@@ -17,11 +17,14 @@ public sealed class WebViewHostManager : IDisposable
 {
     private readonly Dictionary<string, WebView2> _webViews = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _userDataFolder;
-    private CoreWebView2Environment? _environment;
+    private readonly bool _enableDevTools;
+    private Task<CoreWebView2Environment>? _environmentTask;
     private bool _disposed;
 
-    public WebViewHostManager(string sid, string? cacheRoot = null)
+    public WebViewHostManager(string sid, string? cacheRoot = null, bool enableDevTools = false)
     {
+        _enableDevTools = enableDevTools;
+
         if (string.IsNullOrWhiteSpace(sid))
         {
             throw new ArgumentException("SID invalide.", nameof(sid));
@@ -68,50 +71,68 @@ public sealed class WebViewHostManager : IDisposable
         }
 
         // Crée l'environnement partagé une seule fois pour toutes les apps
-        if (_environment is null)
+        // (tâche mémorisée : plusieurs onglets initialisés en parallèle partagent la même création).
+        _environmentTask ??= CreateEnvironmentAsync();
+        CoreWebView2Environment environment;
+        try
         {
-            try
-            {
-                Directory.CreateDirectory(_userDataFolder);
-            }
-            catch (Exception ex)
-            {
-                throw new InvalidOperationException($"Impossible de créer le dossier cache : {_userDataFolder}", ex);
-            }
-
-            // --auth-server-allowlist / --auth-negotiate-delegate-allowlist avec une valeur
-            // bidon (_) coupent l'authentification intégrée Windows (NTLM/Negotiate) : sinon
-            // WebView2 transmet automatiquement et silencieusement les identifiants du compte
-            // Windows de la session aux sites intranet, exactement comme Edge.
-            // msSingleSignOn / msWamBroker + AllowSingleSignOnUsingOSPrimaryAccount=false
-            // coupent le SSO vers le compte Microsoft/AAD connecté à l'OS.
-            var options = new CoreWebView2EnvironmentOptions(
-                additionalBrowserArguments:
-                    "--disable-features=msSingleSignOn,msWamBroker,msImplicitSignin,msaSingleSignOn,AadSingleSignOn " +
-                    "--no-service-autorun " +
-                    "--auth-server-allowlist=_ " +
-                    "--auth-negotiate-delegate-allowlist=_")
-            {
-                AllowSingleSignOnUsingOSPrimaryAccount = false
-            };
-
-            _environment = await CoreWebView2Environment.CreateAsync(
-                browserExecutableFolder: null,
-                userDataFolder: _userDataFolder,
-                options: options);
-
-            Trace.WriteLine($"CoreWebView2Environment créé : {_userDataFolder}");
+            environment = await _environmentTask;
+        }
+        catch
+        {
+            _environmentTask = null;   // permet une nouvelle tentative
+            throw;
         }
 
-        await webView.EnsureCoreWebView2Async(_environment);
+        await webView.EnsureCoreWebView2Async(environment);
 
-        // Activer la sauvegarde des mots de passe (désactivée par défaut dans WebView2)
         if (webView.CoreWebView2 is { } core)
+        {
+            // Sauvegarde des mots de passe (désactivée par défaut dans WebView2)
             core.Settings.IsPasswordAutosaveEnabled = true;
+            // Poste partagé : pas d'outils de développement sauf configuration explicite
+            core.Settings.AreDevToolsEnabled        = _enableDevTools;
+            core.Settings.IsStatusBarEnabled        = true;
+        }
 
         Trace.WriteLine($"WebView2 initialisé pour '{appName}'");
     }
 
+    private async Task<CoreWebView2Environment> CreateEnvironmentAsync()
+    {
+        try
+        {
+            Directory.CreateDirectory(_userDataFolder);
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"Impossible de créer le dossier cache : {_userDataFolder}", ex);
+        }
+
+        // --auth-server-allowlist / --auth-negotiate-delegate-allowlist avec une valeur
+        // bidon (_) coupent l'authentification intégrée Windows (NTLM/Negotiate) : sinon
+        // WebView2 transmet automatiquement et silencieusement les identifiants du compte
+        // Windows de la session aux sites intranet, exactement comme Edge.
+        // msSingleSignOn / msWamBroker + AllowSingleSignOnUsingOSPrimaryAccount=false
+        // coupent le SSO vers le compte Microsoft/AAD connecté à l'OS.
+        var options = new CoreWebView2EnvironmentOptions(
+            additionalBrowserArguments:
+                "--disable-features=msSingleSignOn,msWamBroker,msImplicitSignin,msaSingleSignOn,AadSingleSignOn " +
+                "--no-service-autorun " +
+                "--auth-server-allowlist=_ " +
+                "--auth-negotiate-delegate-allowlist=_")
+        {
+            AllowSingleSignOnUsingOSPrimaryAccount = false
+        };
+
+        var environment = await CoreWebView2Environment.CreateAsync(
+            browserExecutableFolder: null,
+            userDataFolder: _userDataFolder,
+            options: options);
+
+        Trace.WriteLine($"CoreWebView2Environment créé : {_userDataFolder} (runtime {environment.BrowserVersionString})");
+        return environment;
+    }
     /// <summary>
     /// Libère et supprime un WebView2 identifié par sa clé (utile pour la fermeture d'onglet).
     /// </summary>
@@ -164,11 +185,11 @@ public sealed class WebViewHostManager : IDisposable
     /// <summary>
     /// Supprime le dossier de cache WebView2 d'un utilisateur identifié par son SID.
     /// </summary>
-    public static void DeleteCacheForSid(string sid, string? cacheRoot = null)
+    public static bool DeleteCacheForSid(string sid, string? cacheRoot = null)
     {
         if (string.IsNullOrWhiteSpace(sid))
         {
-            return;
+            return true;
         }
 
         var root = cacheRoot ?? Path.Combine(
@@ -177,11 +198,31 @@ public sealed class WebViewHostManager : IDisposable
 
         var folder = Path.Combine(root, SanitizePathToken(sid));
 
-        if (Directory.Exists(folder))
+        if (!Directory.Exists(folder))
         {
-            try   { Directory.Delete(folder, recursive: true); }
-            catch (Exception ex) { Trace.WriteLine($"Impossible de supprimer le cache : {ex.Message}"); }
+            return true;
         }
+
+        // Le processus navigateur WebView2 peut garder des fichiers ouverts quelques secondes
+        // après la fermeture : plusieurs tentatives espacées.
+        for (var attempt = 1; attempt <= 5; attempt++)
+        {
+            try
+            {
+                Directory.Delete(folder, recursive: true);
+                return true;
+            }
+            catch (Exception ex) when (attempt < 5)
+            {
+                Trace.WriteLine($"Suppression du cache (essai {attempt}) : {ex.Message}");
+                System.Threading.Thread.Sleep(400 * attempt);
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"Impossible de supprimer le cache {folder} : {ex.Message}");
+            }
+        }
+        return false;
     }
 
     private static string SanitizePathToken(string value)

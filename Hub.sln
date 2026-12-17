@@ -5,6 +5,10 @@ VisualStudioVersion = 18.5.11709.299 stable
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Hub", "Hub.csproj", "{17E55C5E-F574-F218-9230-86CE04B111D0}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tests", "tests", "{738A3013-EAA1-48FF-BA82-449EFB73B2AC}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Hub.Tests", "tests\Hub.Tests\Hub.Tests.csproj", "{662688A3-B459-4C99-AFA0-2D9C2CFB8563}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -15,11 +19,18 @@ Global
 		{17E55C5E-F574-F218-9230-86CE04B111D0}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{17E55C5E-F574-F218-9230-86CE04B111D0}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{17E55C5E-F574-F218-9230-86CE04B111D0}.Release|Any CPU.Build.0 = Release|Any CPU
+		{662688A3-B459-4C99-AFA0-2D9C2CFB8563}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{662688A3-B459-4C99-AFA0-2D9C2CFB8563}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{662688A3-B459-4C99-AFA0-2D9C2CFB8563}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{662688A3-B459-4C99-AFA0-2D9C2CFB8563}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
 	EndGlobalSection
 	GlobalSection(ExtensibilityGlobals) = postSolution
 		SolutionGuid = {FDA8C85C-E3FF-4AAE-ACF6-C0FC7FD1B974}
+	EndGlobalSection
+	GlobalSection(NestedProjects) = preSolution
+		{662688A3-B459-4C99-AFA0-2D9C2CFB8563} = {738A3013-EAA1-48FF-BA82-449EFB73B2AC}
 	EndGlobalSection
 EndGlobal
